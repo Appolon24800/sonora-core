@@ -18,6 +18,7 @@ archive = { path = "crates/archive" }
 artwork = { path = "crates/artwork" }
 deezer = { path = "crates/deezer" }
 engine = { path = "crates/engine" }
+host = { path = "crates/host" }
 jellyfin = { path = "crates/jellyfin" }
 local = { path = "crates/local" }
 logic = { path = "crates/logic" }

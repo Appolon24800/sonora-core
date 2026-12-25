@@ -1,12 +1,18 @@
 //! What the lyrics sources said about one track, and the ranking of it a sheet shows.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lyrics::LOCAL;
 use lyrics::romanize::{Romanizer, Scripts};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey};
 
 use crate::lyrics::ordered_with_romanizer;
+
+/// How long a source that found nothing for a song is taken at its word. The next song is looked
+/// up as the one before it starts, so this has to outlast a song for its own start to ask
+/// nothing, and it is short enough that lyrics published today show today.
+const MISSED: Duration = Duration::from_secs(10 * 60);
 
 /// What a lyrics panel has to show for the song playing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +53,9 @@ pub fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
 pub struct Found {
     pub hits: Vec<LyricsHit>,
     pub answered: Vec<&'static str>,
+    /// Read only while the answer holds nothing usable. It lives in memory alone, so a restart
+    /// asks again.
+    pub missed: Missed,
     /// Given when the answer is held in memory, so a ranking made ahead is only kept with the
     /// answer it was made from.
     pub stamp: u64,
@@ -55,16 +64,50 @@ pub struct Found {
     pub shown: Option<Arc<Shown>>,
 }
 
+/// When each source last replied to `query`.
+#[derive(Clone, Default)]
+pub struct Missed {
+    query: LyricsQuery,
+    sources: Vec<(&'static str, Instant)>,
+}
+
+impl Missed {
+    /// Notes that `answered` replied to `query` just now.
+    pub fn note(&mut self, query: &LyricsQuery, answered: &[&'static str]) {
+        if !self.query.asks_same(query) {
+            self.query = query.clone();
+            self.sources.clear();
+        }
+        let now = Instant::now();
+        self.sources.retain(|(name, _)| !answered.contains(name));
+        self.sources
+            .extend(answered.iter().map(|name| (*name, now)));
+    }
+
+    /// Whether `provider` replied to `query` within [`MISSED`]. A file's own lyrics are read
+    /// again on every play.
+    fn lately(&self, query: &LyricsQuery, provider: &Arc<dyn LyricsProvider>) -> bool {
+        provider.name() != LOCAL
+            && self.query.asks_same(query)
+            && self
+                .sources
+                .iter()
+                .any(|(name, at)| *name == provider.name() && at.elapsed() < MISSED)
+    }
+}
+
 impl Found {
-    /// Sources that still need asking. Retry empty answers when none can be shown.
+    /// Sources that still need asking. Retry empty answers when none can be shown, once they
+    /// are older than [`MISSED`].
     pub fn pending(
         &self,
         mut asked: Vec<Arc<dyn LyricsProvider>>,
         query: &LyricsQuery,
         enabled: &[&str],
     ) -> Vec<Arc<dyn LyricsProvider>> {
-        if self.usable(query, enabled) {
-            asked.retain(|provider| !self.covers(provider));
+        match self.usable(query, enabled) {
+            true => asked.retain(|provider| !self.covers(provider)),
+            false => asked.retain(|provider| !self.missed.lately(query, provider)),
         }
         asked
     }
@@ -219,11 +262,56 @@ pub fn query_for(track: &Track, key: Option<TrackKey>) -> LyricsQuery {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    use music::{Lyrics as Sheet, LyricsHit, LyricsLine, LyricsWord};
+    use lyrics::LOCAL;
+    use music::{Lyrics as Sheet, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord};
 
-    use super::keep_displayed_first;
+    use super::{Found, MISSED, keep_displayed_first};
+
+    struct Source(&'static str);
+
+    #[async_trait::async_trait]
+    impl LyricsProvider for Source {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        async fn search(&self, _query: &LyricsQuery) -> anyhow::Result<Vec<LyricsHit>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The song's own start does not repeat the misses its lookup ahead just got. A source that
+    /// failed then, one whose miss is old and the file's own tags are still asked.
+    #[test]
+    fn a_fresh_miss_is_not_asked_for_again() {
+        let now = Instant::now();
+        let Some(old) = now.checked_sub(MISSED) else {
+            return;
+        };
+        let query = LyricsQuery {
+            title: "Song".to_owned(),
+            ..Default::default()
+        };
+        let mut found = Found::default();
+        found.missed.note(&query, &["fresh", LOCAL]);
+        found.missed.sources.push(("old", old));
+        let names = ["fresh", "old", "failed", LOCAL];
+        let asked = |query: &LyricsQuery| -> Vec<&str> {
+            let sources = names.map(|name| Arc::new(Source(name)) as Arc<dyn LyricsProvider>);
+            let pending = found.pending(sources.to_vec(), query, &names);
+            pending.iter().map(|source| source.name()).collect()
+        };
+
+        assert_eq!(asked(&query), ["old", "failed", LOCAL]);
+        let renamed = LyricsQuery {
+            title: "Another song".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(asked(&renamed), names);
+    }
 
     fn hit(source: &'static str, lyrics: Sheet) -> LyricsHit {
         LyricsHit {

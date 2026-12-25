@@ -1398,6 +1398,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "host"
+version = "0.55.1"
+dependencies = [
+ "anyhow",
+ "futures",
+ "log",
+ "open",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1736,10 +1746,10 @@ dependencies = [
  "fastrand",
  "futures",
  "gethostname",
+ "host",
  "log",
  "lyrics",
  "music",
- "open",
  "percent-encoding",
  "reqwest 0.13.5",
  "rodio",
@@ -1970,6 +1980,7 @@ dependencies = [
  "dirs",
  "engine",
  "fastrand",
+ "host",
  "libc",
  "lofty",
  "log",
@@ -3556,11 +3567,11 @@ dependencies = [
  "agent",
  "anyhow",
  "async-trait",
+ "host",
  "jiff",
  "log",
  "md-5",
  "music",
- "open",
  "percent-encoding",
  "reqwest 0.13.5",
  "serde",
@@ -3965,12 +3976,12 @@ dependencies = [
  "fastrand",
  "futures",
  "gethostname",
+ "host",
  "http",
  "jiff",
  "log",
  "lyrics",
  "music",
- "open",
  "percent-encoding",
  "reqwest 0.13.5",
  "ring",
@@ -4376,11 +4387,11 @@ dependencies = [
  "engine",
  "fastrand",
  "futures",
+ "host",
  "jiff",
  "log",
  "md-5",
  "music",
- "open",
  "reqwest 0.13.5",
  "rodio",
  "roxmltree",

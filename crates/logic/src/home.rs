@@ -397,7 +397,7 @@ fn album_of(track: &Track) -> Option<Album> {
 }
 
 /// The release `track` is on, as far as the track tells. `None` when it names none.
-fn record_of(track: &Track) -> Option<Album> {
+pub fn record_of(track: &Track) -> Option<Album> {
     let id = track.album_id.clone()?;
     if track.album.trim().is_empty() {
         return None;

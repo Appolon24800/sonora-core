@@ -938,7 +938,7 @@ fn artists(
 
 /// The picture of an artist credit: the one it came with, else the portrait fetched for its id.
 /// An empty address counts as none.
-fn pictured<'a>(
+pub fn pictured<'a>(
     face: Option<&'a String>,
     id: Option<&ItemId>,
     portraits: &'a HashMap<String, String>,

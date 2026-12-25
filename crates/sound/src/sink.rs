@@ -6,7 +6,7 @@
 use std::num::NonZero;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ardftsrc::RealtimeResampler;
@@ -33,6 +33,11 @@ const WATCH_POLL: Duration = Duration::from_secs(1);
 /// count is the position every report reads, so it lags by at most this, under a millisecond at
 /// any rate a device runs at, for one atomic add where there was one per sample.
 const REPORT_EVERY: u32 = 64;
+/// How long what is queued may go unplayed before the output counts as dead.
+const STALL: Duration = Duration::from_secs(4);
+/// How many looks at the queue that takes too. Android freezes an app in the background, and the
+/// time it spent frozen says nothing about the output.
+const STALL_LOOKS: u32 = 20;
 
 /// What the cue does with the next write. It rides in an `AtomicU8`, so it converts at that
 /// boundary and stays a type everywhere else.
@@ -200,6 +205,59 @@ impl Spares {
     }
 }
 
+/// Sonora already tracks position and applies gain. Keep only the pause and stop
+/// controls on the audio thread, without a completion channel for each packet.
+pub(crate) struct Player {
+    queue: Arc<rodio::queue::SourcesQueueInput>,
+    state: Arc<AtomicU8>,
+}
+
+impl Player {
+    const PLAYING: u8 = 0;
+    const PAUSED: u8 = 1;
+    const STOPPED: u8 = 2;
+    /// Match rodio's control interval. Each packet also checks before its first sample.
+    const INTERVAL: Duration = Duration::from_millis(5);
+
+    pub(crate) fn new() -> (Self, rodio::queue::SourcesQueueOutput) {
+        let (queue, source) = rodio::queue::queue(true);
+        (
+            Self {
+                queue,
+                state: Arc::default(),
+            },
+            source,
+        )
+    }
+
+    fn append(&self, chunk: Chunk) {
+        let state = self.state.clone();
+        self.queue
+            .append(chunk.pausable(false).stoppable().periodic_access(
+                Self::INTERVAL,
+                move |source| match state.load(Ordering::Relaxed) {
+                    Self::STOPPED => source.stop(),
+                    status => source.inner_mut().set_paused(status == Self::PAUSED),
+                },
+            ));
+    }
+
+    pub(crate) fn play(&self) {
+        self.state.store(Self::PLAYING, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pause(&self) {
+        self.state.store(Self::PAUSED, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.state.store(Self::STOPPED, Ordering::Relaxed);
+        self.queue.set_keep_alive_if_empty(false);
+    }
+}
+
 /// One packet in the output queue, which ends once the cue moves on a generation and counts
 /// itself out of `live` as it ends or drops. The last one out clears the published format, and
 /// its buffer goes back to the spares when it drops.
@@ -330,6 +388,31 @@ impl Drop for Chunk {
     }
 }
 
+/// Watches the queue for an output that takes nothing from it any more.
+#[derive(Default)]
+struct Stall {
+    /// The count of played samples at the first look that found it standing still, and when.
+    since: Option<(u64, Instant)>,
+    looks: u32,
+}
+
+impl Stall {
+    /// Looks at the queue once at `now`, and says whether the output has stopped for good.
+    fn look(&mut self, queued: bool, played: u64, now: Instant) -> bool {
+        match self.since {
+            Some((stood, since)) if queued && stood == played => {
+                self.looks += 1;
+                self.looks >= STALL_LOOKS && now.duration_since(since) >= STALL
+            }
+            _ => {
+                self.since = queued.then_some((played, now));
+                self.looks = 0;
+                false
+            }
+        }
+    }
+}
+
 /// The shared rodio output with a paced queue in front of it. A write blocks once enough is
 /// queued, which keeps a decoder in step with playback. A write on an output that has to reopen
 /// reports it gone; the output also says so on `changed` itself, playing or not.
@@ -337,13 +420,14 @@ pub struct Paced {
     output: Output,
     queue: Queue,
     changed: UnboundedSender<()>,
+    stall: Stall,
 }
 
 /// What one player is fed, all at the device's rate already, so a pause or a clear acts on it at
 /// once. A packet at another rate goes through the resampler, and one at the device's rate goes in
 /// as it is.
 struct Queue {
-    player: Arc<rodio::Player>,
+    player: Arc<Player>,
     /// Where every chunk appended to `player` publishes its format.
     format: PublishedFormat,
     /// The rate the device runs at.
@@ -375,6 +459,7 @@ impl Paced {
             output,
             queue,
             changed,
+            stall: Stall::default(),
         })
     }
 
@@ -383,6 +468,7 @@ impl Paced {
             return Err(self.disconnected());
         }
         self.queue.draining = false;
+        self.stall = Stall::default();
         self.output.play();
         // a stream that paused on a device the system no longer plays on retires as it wakes
         if self.output.failed() {
@@ -435,6 +521,24 @@ impl Paced {
         self.queue.full()
     }
 
+    /// Reports the output gone when it has stopped playing what is queued without saying so, as an
+    /// Android stream can after the system changed the audio behind it. Call it on each look at
+    /// the queue while playing. Desktop sound servers hold a stream back on purpose, so it is
+    /// only watched on Android.
+    pub fn check(&mut self) -> Result<(), Gone> {
+        if !cfg!(target_os = "android") {
+            return Ok(());
+        }
+        let queued = self.queue.live.load(Ordering::Relaxed) > 0;
+        let played = self.queue.cue.played();
+        if !self.stall.look(queued, played, Instant::now()) {
+            return Ok(());
+        }
+        log::warn!("sink: the output stopped taking audio, reopening");
+        self.output.retire();
+        Err(self.disconnected())
+    }
+
     /// Flush the resampler. This ends the stream, so it is for when nothing follows: the end of
     /// the queue, or a writer that stops.
     pub fn flush(&mut self) -> usize {
@@ -475,7 +579,7 @@ impl Paced {
 
 impl Queue {
     /// A queue for `player`, whose chunks publish into `format`, on a device that runs at `rate`.
-    fn new(player: Arc<rodio::Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
+    fn new(player: Arc<Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
         // the input format is a placeholder: each packet starts a span in its own
         let config = ardftsrc::PRESET_GOOD
             .with_input_rate(rate as usize)
@@ -672,18 +776,17 @@ mod tests {
     fn a_new_track_starts_on_a_fresh_frame() {
         let (cue, _) = Cue::new();
         let (live, spares) = (Arc::default(), Spares::new());
-        let append =
-            |player: &rodio::Player, format: &PublishedFormat, samples: &[f32], channels| {
-                let packet = packet(samples.to_vec(), channels, 48_000).unwrap();
-                player.append(Chunk::new(
-                    packet,
-                    cue.generation(),
-                    format,
-                    &cue,
-                    &live,
-                    &spares,
-                ));
-            };
+        let append = |player: &Player, format: &PublishedFormat, samples: &[f32], channels| {
+            let packet = packet(samples.to_vec(), channels, 48_000).unwrap();
+            player.append(Chunk::new(
+                packet,
+                cue.generation(),
+                format,
+                &cue,
+                &live,
+                &spares,
+            ));
+        };
         let tone = |i: usize| (i as f32 * 0.05).sin();
         let mono: Vec<f32> = (0..256).map(tone).collect();
         let stereo: Vec<f32> = (1..1_025).flat_map(|i| [tone(i), 0.]).collect();
@@ -743,9 +846,47 @@ mod tests {
         assert!(chain.take(256).any(|sample| sample != 0.));
     }
 
+    /// An output counts as dead only once a queue stood still for long enough, over enough
+    /// looks, so neither a pause, a slow start nor the time an app spent frozen reopens it.
+    #[test]
+    fn only_a_queue_that_stands_still_is_stalled() {
+        let start = Instant::now();
+        let at = |look: u32| start + STALL * look / STALL_LOOKS;
+        let mut stall = Stall::default();
+        assert!((0..STALL_LOOKS).all(|look| !stall.look(true, 7, at(look))));
+        assert!(stall.look(true, 7, at(STALL_LOOKS)));
+
+        let mut playing = Stall::default();
+        assert!((0..100).all(|look| !playing.look(true, u64::from(look), at(look))));
+
+        let mut empty = Stall::default();
+        assert!((0..100).all(|look| !empty.look(false, 7, at(look))));
+
+        let mut frozen = Stall::default();
+        frozen.look(true, 7, start);
+        assert!(!frozen.look(true, 7, start + STALL * 100));
+    }
+
+    /// A paused source must leave the shared mixer when its engine goes away,
+    /// even if another packet is waiting behind it.
+    #[test]
+    fn dropping_a_paused_player_releases_its_queue() {
+        let (cue, _) = Cue::new();
+        let (player, mut chain, format) = open();
+        let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
+        queue.player.pause();
+        for _ in 0..2 {
+            queue.write(packet(vec![0.5; 2048], 2, 48_000).unwrap());
+        }
+        assert_eq!(chain.next(), Some(0.));
+        drop(queue);
+        assert!(chain.by_ref().take(512).count() < 512);
+        assert_eq!(cue.played(), 0);
+    }
+
     /// A player and the chain its queue plays through, as an output opens them.
-    fn open() -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
-        let (player, queue) = rodio::Player::new();
+    fn open() -> (Player, impl Iterator<Item = f32>, PublishedFormat) {
+        let (player, queue) = Player::new();
         let format = PublishedFormat::default();
         let writer = EqualizerWriter::new(true, false, Curve::bands(&[12.; 10]));
         let chain = Chain {
