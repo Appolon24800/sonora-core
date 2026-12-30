@@ -967,11 +967,13 @@ impl<O: Provenance> Order<O> {
             .chain(self.current.as_ref())
             .map(|entry| entry.uid.clone())
             .collect();
+        let uids: HashSet<&str> = uids.iter().map(String::as_str).collect();
         let before = self.upcoming.len() + self.source.len();
         // shuffle lines up played songs again under their own uid, so upcoming is sifted alone
-        self.upcoming.retain(|entry| !uids.contains(&entry.uid));
+        self.upcoming
+            .retain(|entry| !uids.contains(entry.uid.as_str()));
         self.source
-            .retain(|entry| heard.contains(&entry.uid) || !uids.contains(&entry.uid));
+            .retain(|entry| heard.contains(&entry.uid) || !uids.contains(entry.uid.as_str()));
         if before != self.upcoming.len() + self.source.len() {
             self.changed();
         }
@@ -981,6 +983,7 @@ impl<O: Provenance> Order<O> {
         if ids.is_empty() {
             return false;
         }
+        let ids: HashSet<&TrackId> = ids.iter().collect();
         let matches = |entry: &Entry<O>| entry.track.id.as_ref().is_some_and(|id| ids.contains(id));
         let current_removed = self.current.as_ref().is_some_and(matches);
         if sift(
@@ -1544,14 +1547,18 @@ impl<O: Provenance> Order<O> {
         if rows.iter().copied().eq(at..at + rows.len()) {
             return;
         }
-        let moved: Vec<Entry<O>> = rows
-            .iter()
-            .rev()
-            .map(|&row| self.upcoming.remove(row).expect("rows were checked"))
-            .collect();
-        for (offset, entry) in moved.into_iter().rev().enumerate() {
-            self.upcoming.insert(at + offset, entry);
+        let mut next = rows.iter().copied().peekable();
+        let (mut moved, mut kept) = (Vec::with_capacity(rows.len()), VecDeque::new());
+        for (row, entry) in self.upcoming.drain(..).enumerate() {
+            match next.next_if_eq(&row) {
+                Some(_) => moved.push(entry),
+                None => kept.push_back(entry),
+            }
         }
+        let tail = kept.split_off(at);
+        kept.extend(moved);
+        kept.extend(tail);
+        self.upcoming = kept;
         let run = at..at + rows.len();
         // The run lands in one gap, so the entries around that gap decide its kind for all of
         // it, exactly as they do for a single move: the run itself is not part of the stretch
@@ -2047,6 +2054,78 @@ mod tests {
                 "the whole run joins the stretch it landed on, not just its first song"
             );
         }
+    }
+
+    #[test]
+    fn moving_a_run_ignores_invalid_and_duplicate_rows() {
+        let mut order = Order::<()>::new(false);
+        order.start(
+            (0..6).map(|index| track(&index.to_string())).collect(),
+            0,
+            None,
+        );
+        let before = order.revision();
+
+        order.move_upcoming_to_gap_many(&[99, 2, 2, 4, 0], usize::MAX);
+
+        let names: Vec<_> = order.upcoming().map(|track| track.name.clone()).collect();
+        assert_eq!(names, ["2", "4", "1", "3", "5"]);
+        assert!(order.revision() > before);
+    }
+
+    #[test]
+    fn remove_tracks_reports_current_and_drops_all_matching_occurrences() {
+        let mut order = Order::<()>::new(false);
+        order.start([track("a"), track("b"), track("c")].into(), 1, None);
+        let id = TrackId::from("b");
+        let before = order.revision();
+
+        assert!(order.remove_tracks(&[id.clone(), id.clone()]));
+        assert!(order.current().is_none());
+        assert!(
+            order
+                .past()
+                .chain(order.upcoming())
+                .all(|track| track.id.as_ref() != Some(&id))
+        );
+        assert!(order.revision() != before);
+
+        order.reset();
+        assert!(
+            order
+                .past()
+                .chain(order.current())
+                .chain(order.upcoming())
+                .all(|track| track.id.as_ref() != Some(&id))
+        );
+        assert!(!order.remove_tracks(&[id]));
+    }
+
+    #[test]
+    fn leave_out_keeps_played_and_current_entries() {
+        let mut order = Order::<()>::new(false);
+        order.start(
+            [track("a"), track("b"), track("c"), track("d")].into(),
+            1,
+            None,
+        );
+        let played = order.uid(QueuePosition::Past(0)).unwrap().to_owned();
+        let current = order.uid(QueuePosition::Current).unwrap().to_owned();
+        let removed = order.uid(QueuePosition::Upcoming(1)).unwrap().to_owned();
+
+        order.leave_out(&[removed.clone(), removed.clone(), "missing".to_owned()]);
+
+        assert_eq!(order.uid(QueuePosition::Past(0)), Some(played.as_str()));
+        assert_eq!(order.current_uid(), Some(current.as_str()));
+        assert!(order.upcoming_uids().all(|uid| uid != removed));
+        order.reset();
+        assert!(
+            order
+                .past()
+                .chain(order.current())
+                .chain(order.upcoming())
+                .all(|track| track.name != "d")
+        );
     }
 
     #[test]
