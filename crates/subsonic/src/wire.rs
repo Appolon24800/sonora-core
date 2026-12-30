@@ -196,6 +196,16 @@ pub fn playlist(
     }
 }
 
+/// The revision of a playlist's songs, from the moment the server says it last `changed`. `None`
+/// unless the moment tells two edits apart, so whole seconds are too coarse, and unless the server
+/// says the playlist is not `readonly`: a smart playlist's songs change without a new moment, and
+/// only a server that answers `readonly` tells one from the rest.
+pub fn revision(readonly: Option<bool>, changed: Option<&str>) -> Option<Vec<u8>> {
+    changed
+        .filter(|changed| readonly == Some(false) && changed.contains('.'))
+        .map(|changed| changed.as_bytes().to_vec())
+}
+
 pub fn saved_artist(source: &ArtistId3, cover: Option<String>) -> SavedArtist {
     SavedArtist {
         id: ItemId::provider(source.id.clone()),
@@ -300,5 +310,15 @@ mod tests {
         assert!(listed(Some("admin")).owned);
         assert!(!listed(Some("someone")).owned);
         assert!(!listed(None).owned);
+    }
+
+    #[test]
+    fn a_playlist_has_a_revision_only_when_its_moment_can_be_trusted() {
+        let fine = Some("2026-12-30T01:02:03.456789Z");
+        assert!(revision(Some(false), fine).is_some());
+        assert_eq!(revision(Some(true), fine), None);
+        assert_eq!(revision(None, fine), None);
+        assert_eq!(revision(Some(false), None), None);
+        assert_eq!(revision(Some(false), Some("2026-12-30T01:02:03Z")), None);
     }
 }

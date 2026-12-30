@@ -15,7 +15,7 @@ use music::{
 };
 use tokio::sync::mpsc;
 
-use crate::playlist_pages::{self, PlaylistPages, Stamp};
+use crate::playlist_pages::{self, PlaylistPages, Stamp, Standing};
 
 const ARTISTS: usize = 32;
 const ARTIST_PROFILES: usize = 64;
@@ -494,8 +494,10 @@ impl CatalogSource {
             .flatten()
     }
 
-    /// Keeps rows a page made whole itself, by listing the playlist to the end or editing it.
-    pub async fn keep_playlist(&self, playlist: Playlist, tracks: Vec<Track>) {
+    /// Keeps rows a page made whole itself, by listing the playlist to the end or editing it. Its
+    /// row may be newer than those rows, so they are kept under no revision.
+    pub async fn keep_playlist(&self, mut playlist: Playlist, tracks: Vec<Track>) {
+        playlist.revision = None;
         let stamp = Stamp::of(&playlist);
         self.keep(stamp, playlist, tracks, playlist_pages::now())
             .await;
@@ -572,7 +574,9 @@ impl CatalogSource {
     }
 
     /// The membership of each of `rows`, in order, with as many covers as asked. A playlist whose
-    /// kept page is out of date is read whole, and that one read keeps its page too.
+    /// kept page is out of date is read whole, and that one read keeps its page too. One the
+    /// provider says did not change since is answered from its page, unless covers are asked for,
+    /// since a kept cover address may carry an old signature.
     pub async fn memberships(
         &self,
         rows: Vec<(Playlist, usize)>,
@@ -582,26 +586,42 @@ impl CatalogSource {
             let requests: Vec<_> = rows.iter().map(request).collect();
             return self.backend.playlist_memberships(&requests).await;
         };
-        let ids: Vec<ItemId> = rows.iter().map(|(row, _)| row.id.clone()).collect();
-        let count = ids.len();
-        let kept = tokio::task::spawn_blocking(move || pages.stamps(&ids))
+        let listed: Vec<Playlist> = rows.iter().map(|(row, _)| row.clone()).collect();
+        let kept = tokio::task::spawn_blocking(move || pages.standings(&listed))
             .await
-            .unwrap_or_else(|_| vec![None; count]);
+            .unwrap_or_default();
+        let kept = kept
+            .into_iter()
+            .chain(std::iter::repeat_with(|| Standing::Outdated));
         futures::stream::iter(rows.into_iter().zip(kept))
             .map(|(asked, kept)| async move {
-                let stamp = Stamp::of(&asked.0);
-                if kept == Some(stamp) {
-                    let mut listed = self.backend.playlist_memberships(&[request(&asked)]).await;
-                    return listed
-                        .pop()
-                        .unwrap_or_else(|| Err(anyhow!("no answer for the playlist")));
+                match kept {
+                    Standing::Current(tracks) if asked.1 == 0 => {
+                        return Ok(PlaylistMembership {
+                            tracks,
+                            covers: Vec::new(),
+                            revision: asked.0.revision,
+                        });
+                    }
+                    Standing::Current(_) | Standing::Unsure => {
+                        let mut listed =
+                            self.backend.playlist_memberships(&[request(&asked)]).await;
+                        return listed
+                            .pop()
+                            .unwrap_or_else(|| Err(anyhow!("no answer for the playlist")));
+                    }
+                    Standing::Outdated => {}
                 }
                 let (row, covers) = asked;
-                let tracks = self.read_whole(&row.id, Some(stamp)).await?.tracks;
+                let detail = self.read_whole(&row.id, Some(Stamp::of(&row))).await?;
                 Ok(PlaylistMembership {
-                    covers: music::distinct_covers(&tracks, covers),
-                    tracks: tracks.into_iter().filter_map(|track| track.id).collect(),
-                    revision: None,
+                    covers: music::distinct_covers(&detail.tracks, covers),
+                    tracks: detail
+                        .tracks
+                        .into_iter()
+                        .filter_map(|track| track.id)
+                        .collect(),
+                    revision: detail.playlist.revision,
                 })
             })
             .buffered(MEMBERSHIPS_AT_ONCE)
@@ -935,6 +955,7 @@ mod tests {
                 playlist: Playlist {
                     id: ItemId::provider(id),
                     name: format!("{}:{id}", self.label),
+                    revision: (id == "dated").then(|| vec![1]),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1091,6 +1112,35 @@ mod tests {
 
         assert_eq!(api.called("playlist", "list"), 1);
         assert_eq!(api.called("membership", "list"), 1);
+    }
+
+    /// A playlist whose provider names its revision is not asked for again until that changes,
+    /// except for its covers.
+    #[tokio::test]
+    async fn an_unchanged_playlist_is_answered_from_its_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(FakeBackend::new("remote"));
+        let mut catalog = CatalogSource::test(api.clone());
+        let cache = storage::Cache::at(dir.path().join("cache.sqlite"));
+        catalog.pages = Some(PlaylistPages::new(cache, "remote"));
+        let row = api.playlist_value("dated").playlist;
+        let edited = Playlist {
+            revision: Some(vec![2]),
+            ..row.clone()
+        };
+
+        let asked = [
+            (&row, 0, 1, 0),
+            (&row, 0, 1, 0),
+            (&row, 4, 1, 1),
+            (&edited, 0, 2, 1),
+        ];
+        for (row, covers, pages, lists) in asked {
+            let listed = catalog.memberships(vec![(row.clone(), covers)]).await;
+            assert!(listed[0].is_ok());
+            assert_eq!(api.called("playlist", "dated"), pages);
+            assert_eq!(api.called("membership", "dated"), lists);
+        }
     }
 
     #[tokio::test]
