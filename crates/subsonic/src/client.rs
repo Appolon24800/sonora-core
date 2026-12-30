@@ -46,6 +46,9 @@ const HOME_ALBUMS: i32 = 12;
 /// How many albums playing an artist reads at once.
 const ALBUM_READS: usize = 4;
 const LIBRARY_PAGE: i32 = 500;
+/// How many pages of the songs are read at once. A server on a small CPU answers them no faster
+/// for more, and everything else asked of it meanwhile waits longer.
+const LIBRARY_READS: usize = 4;
 /// How many songs, albums and artists a search asks for.
 const FOUND_SONGS: i32 = 50;
 const FOUND_ALBUMS: i32 = 30;
@@ -352,6 +355,22 @@ impl SubsonicClient {
         let rows = part(&mut kept).take().unwrap_or_default();
         *last = Some(Ok(kept));
         Ok(rows)
+    }
+
+    /// One page of every song in the chosen libraries, from `offset` on.
+    async fn songs_from(&self, offset: i32) -> Result<Vec<Child>> {
+        let options = Search3Options::new()
+            .artist_count(0)
+            .album_count(0)
+            .song_count(LIBRARY_PAGE)
+            .song_offset(offset);
+        let page = self
+            .client
+            .search3("", &self.scoped(options))
+            .await
+            .map_err(bare)
+            .context("cannot load the songs")?;
+        Ok(page.song)
     }
 
     /// The songs of a similar-songs answer that are in the chosen library, since those endpoints
@@ -1305,32 +1324,30 @@ impl MusicApi for SubsonicClient {
     }
 
     /// Every song on the server. An empty `search3` query lists the whole library on
-    /// OpenSubsonic servers, a page at a time.
+    /// OpenSubsonic servers, a page at a time. The first page is read alone, since a small library
+    /// ends with it, and the rest `LIBRARY_READS` at a time. Pages are taken in order, so the
+    /// first short one still ends the listing and drops what was asked for past it.
     async fn all_tracks(&self) -> Result<Vec<Track>> {
         let mut tracks = Vec::new();
         let mut offset = 0i32;
-        loop {
-            let page = self
-                .client
-                .search3(
-                    "",
-                    &self.scoped(
-                        Search3Options::new()
-                            .artist_count(0)
-                            .album_count(0)
-                            .song_count(LIBRARY_PAGE)
-                            .song_offset(offset),
-                    ),
-                )
-                .await
-                .map_err(bare)
-                .context("cannot load the songs")?;
-            let fetched = page.song.len();
-            tracks.extend(page.song.into_iter().map(|song| self.song(song)));
-            if fetched < LIBRARY_PAGE as usize {
-                break;
+        let mut reads = 1;
+        'listing: loop {
+            let mut pages = stream::iter((offset..).step_by(LIBRARY_PAGE as usize))
+                .map(|offset| self.songs_from(offset))
+                .buffered(reads);
+            while let Some(page) = pages.next().await.transpose()? {
+                let fetched = page.len() as i32;
+                tracks.extend(page.into_iter().map(|song| self.song(song)));
+                if fetched < LIBRARY_PAGE {
+                    break 'listing;
+                }
+                offset += fetched;
+                // a server that answers more than it was asked for shifts every page after it
+                if reads == 1 || fetched > LIBRARY_PAGE {
+                    break;
+                }
             }
-            offset += fetched as i32;
+            reads = LIBRARY_READS;
         }
         self.mark_subtitles(&mut tracks).await;
         Ok(tracks)
@@ -2730,13 +2747,45 @@ mod tests {
             .rsplit('/')
             .next()
             .unwrap_or("");
-        let body = canned(endpoint, target);
+        let body = match song_page(target) {
+            Some((offset, body)) => {
+                // a later page answers sooner, so pages kept in the order they land would show
+                tokio::time::sleep(Duration::from_millis(40u64.saturating_sub(offset / 50))).await;
+                body
+            }
+            None => canned(endpoint, target),
+        };
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
         socket.write_all(response.as_bytes()).await.ok();
+    }
+
+    /// A page of every song in a library whose id is how many songs it holds, with its offset.
+    /// Library 1400 answers 700 songs whatever it is asked for, and 2001 fails its third page.
+    fn song_page(target: &str) -> Option<(u64, String)> {
+        let value = |name: &str| {
+            target
+                .split(['?', '&'])
+                .filter_map(|part| part.split_once('='))
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+        };
+        let total = value("musicFolderId")?;
+        let asked = value("songCount").filter(|count| *count == LIBRARY_PAGE as u64)?;
+        let offset = value("songOffset").unwrap_or(0);
+        if total == 2001 && offset == 1000 {
+            return Some((offset, "no json".to_owned()));
+        }
+        let count = if total == 1400 { 700 } else { asked };
+        let songs: Vec<_> = (offset..total.min(offset + count))
+            .map(|n| serde_json::json!({"id": format!("s-{n}"), "isDir": false, "title": "Song"}))
+            .collect();
+        let body = serde_json::json!({"subsonic-response": {"status": "ok", "version": "1.16.1",
+            "searchResult3": {"song": songs, "album": [], "artist": []}}});
+        Some((offset, body.to_string()))
     }
 
     /// The least JSON that keeps one endpoint's caller reading: listing endpoints answer
@@ -3093,6 +3142,26 @@ mod tests {
             result.is_err(),
             "a scoped artist page must not fall back to server-wide data"
         );
+    }
+
+    #[tokio::test]
+    async fn every_song_is_listed_once_and_in_order() {
+        for total in [4, 500, 1000, 1400, 5300] {
+            let stub = Stub::start().await;
+            let tracks = stub.client(Some(total)).all_tracks().await.unwrap();
+            let ids: Vec<_> = tracks.iter().filter_map(Track::provider_id).collect();
+            let wanted: Vec<_> = (0..total).map(|n| format!("s-{n}")).collect();
+            assert_eq!(ids, wanted);
+            if total < i64::from(LIBRARY_PAGE) {
+                assert_eq!(stub.asked().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_leaves_no_half_library() {
+        let stub = Stub::start().await;
+        assert!(stub.client(Some(2001)).all_tracks().await.is_err());
     }
 
     #[tokio::test]
