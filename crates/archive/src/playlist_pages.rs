@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use music::{ItemId, Playlist, PlaylistDetail, Track};
+use music::{ItemId, Playlist, PlaylistDetail, Track, TrackId};
 use serde::{Deserialize, Serialize};
 
 /// The part of a key every kept page shares after the provider's slug. The slug comes first, so
@@ -28,6 +29,9 @@ pub struct Stamp {
 #[derive(Serialize, Deserialize)]
 struct Kept<P, T> {
     stamp: Stamp,
+    /// The provider's revision of the rows, for one that names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<Vec<u8>>,
     playlist: P,
     tracks: T,
 }
@@ -36,6 +40,46 @@ struct Kept<P, T> {
 #[derive(Deserialize)]
 struct Heading {
     stamp: Stamp,
+}
+
+/// A kept page read for the songs it holds. Serde skips over the rest of each row.
+#[derive(Deserialize)]
+struct Marks {
+    stamp: Stamp,
+    #[serde(default)]
+    revision: Option<Vec<u8>>,
+    tracks: Vec<Mark>,
+}
+
+#[derive(Deserialize)]
+struct Mark {
+    id: Option<TrackId>,
+}
+
+/// How a kept page stands against the library row of its playlist.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The provider names the revision the page was read at, so these are the playlist's songs.
+    Current(HashSet<TrackId>),
+    /// Nothing says the page is old, but the songs have to be asked for to be sure.
+    Unsure,
+    /// There is no page, or the playlist changed after it was kept.
+    Outdated,
+}
+
+impl Marks {
+    fn standing(self, row: &Playlist) -> Standing {
+        if self.stamp != Stamp::of(row) || (row.revision.is_some() && row.revision != self.revision)
+        {
+            return Standing::Outdated;
+        }
+        // a server counts songs whose file is missing without listing them, and lists them again
+        // under the same revision once the file is back
+        if row.revision.is_none() || self.tracks.len() != row.track_count as usize {
+            return Standing::Unsure;
+        }
+        Standing::Current(self.tracks.into_iter().filter_map(|mark| mark.id).collect())
+    }
 }
 
 impl Stamp {
@@ -90,11 +134,29 @@ impl PlaylistPages {
         }
     }
 
+    /// How the kept page of each of `rows` stands against it, in order.
+    pub fn standings(&self, rows: &[Playlist]) -> Vec<Standing> {
+        let keys: Vec<String> = rows.iter().map(|row| self.key(&row.id)).collect();
+        let read = self
+            .cache
+            .read_all(&keys, |value| serde_json::from_str::<Marks>(value))
+            .inspect_err(|error| log::warn!("catalog: cannot read the kept playlists: {error:#}"))
+            .unwrap_or_default();
+        let mut read = read.into_iter();
+        rows.iter()
+            .map(|row| match read.next() {
+                Some(Some(Ok(marks))) => marks.standing(row),
+                _ => Standing::Outdated,
+            })
+            .collect()
+    }
+
     /// Keeps a playlist's whole page. `at` is how new its rows are, in milliseconds, and a page
     /// older than the one already kept leaves that one in place.
     pub fn keep(&self, stamp: Stamp, playlist: &Playlist, tracks: &[Track], at: i64) {
         let kept = Kept {
             stamp,
+            revision: playlist.revision.clone(),
             playlist,
             tracks,
         };
@@ -145,5 +207,40 @@ mod tests {
             pages.stamps(&[id, ItemId::provider("p.2")]),
             vec![Some(Stamp::of(&newer)), None]
         );
+    }
+
+    /// A page answers for its playlist only when the provider names the same revision and listed
+    /// every row it counts. An edit that keeps the count changes the revision alone.
+    #[test]
+    fn only_a_whole_page_of_the_same_revision_is_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = PlaylistPages::new(
+            storage::Cache::at(dir.path().join("cache.sqlite")),
+            "subsonic",
+        );
+        let at = |revision: Option<&str>| Playlist {
+            revision: revision.map(|revision| revision.as_bytes().to_vec()),
+            ..playlist(2)
+        };
+        let song = |id: &str| Track {
+            id: Some(TrackId::from(id)),
+            ..Default::default()
+        };
+        let standing = |row: Playlist| pages.standings(&[row]).remove(0);
+        assert_eq!(standing(at(Some("a"))), Standing::Outdated);
+
+        let (kept, songs) = (at(Some("a")), [song("one"), song("two")]);
+        pages.keep(Stamp::of(&kept), &kept, &songs, 10);
+        let held = songs.iter().filter_map(|song| song.id.clone()).collect();
+        assert_eq!(standing(at(Some("a"))), Standing::Current(held));
+        assert_eq!(standing(at(Some("b"))), Standing::Outdated);
+        assert_eq!(standing(at(None)), Standing::Unsure);
+
+        pages.keep(Stamp::of(&kept), &kept, &songs[..1], 20);
+        assert_eq!(standing(at(Some("a"))), Standing::Unsure);
+
+        let unnamed = at(None);
+        pages.keep(Stamp::of(&unnamed), &unnamed, &songs, 30);
+        assert_eq!(standing(at(Some("a"))), Standing::Outdated);
     }
 }

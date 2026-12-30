@@ -775,6 +775,7 @@ impl SubsonicClient {
             &self.username,
         );
         playlist.read_only = detail.readonly.unwrap_or(false);
+        playlist.revision = wire::revision(detail.readonly, detail.changed.as_deref());
         if playlist.track_count == 0 {
             playlist.track_count = tracks.len() as u32;
         }
@@ -987,6 +988,7 @@ impl SubsonicClient {
             .and_then(|id| self.cover_url(id, COVER));
         Playlist {
             read_only: source.readonly.unwrap_or(false),
+            revision: wire::revision(source.readonly, source.changed.as_deref()),
             ..wire::playlist(
                 &source.id,
                 &source.name,
